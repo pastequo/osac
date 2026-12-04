@@ -29,6 +29,18 @@ func (e *NotFoundError) Error() string {
 	return fmt.Sprintf("resource not found: %s", e.Resource)
 }
 
+// TemplateNotFoundError indicates a template lookup by name returned no
+// results from AAP. Name-based lookups answer HTTP 200 with an empty result
+// set rather than HTTP 404, so this is distinct from NotFoundError. Only
+// definitive empty lookups produce this error; request failures do not.
+type TemplateNotFoundError struct {
+	Template string
+}
+
+func (e *TemplateNotFoundError) Error() string {
+	return fmt.Sprintf("template %s not found", e.Template)
+}
+
 // MethodNotAllowedError indicates the requested operation is not allowed (HTTP 405).
 // For job cancellation, this typically means the job is already in a terminal state.
 type MethodNotAllowedError struct {
@@ -445,7 +457,7 @@ func (c *Client) getTemplateFromEndpoint(ctx context.Context, templateEndpoint, 
 	}
 
 	if result.Count == 0 {
-		return nil, fmt.Errorf("template %s not found", templateName)
+		return nil, &TemplateNotFoundError{Template: templateName}
 	}
 
 	template := result.Results[0]
@@ -456,20 +468,31 @@ func (c *Client) getTemplateFromEndpoint(ctx context.Context, templateEndpoint, 
 // GetTemplateByName queries AAP to find a template by name.
 // Returns the template with its ID, name, and type.
 // This method does not use caching.
+// Returns TemplateNotFoundError only when both the job-template and
+// workflow-template lookups definitively returned no match.
 func (c *Client) GetTemplateByName(ctx context.Context, templateName string) (*Template, error) {
 	// Try job template first
-	template, lookupErr := c.getTemplateFromEndpoint(ctx, JobTemplatesEndpoint, templateName, TemplateTypeJob)
-	if lookupErr == nil {
+	template, jobErr := c.getTemplateFromEndpoint(ctx, JobTemplatesEndpoint, templateName, TemplateTypeJob)
+	if jobErr == nil {
 		return template, nil
 	}
 
 	// Try workflow template
-	template, lookupErr = c.getTemplateFromEndpoint(ctx, WorkflowJobTemplatesEndpoint, templateName, TemplateTypeWorkflow)
-	if lookupErr == nil {
+	template, workflowErr := c.getTemplateFromEndpoint(ctx, WorkflowJobTemplatesEndpoint, templateName, TemplateTypeWorkflow)
+	if workflowErr == nil {
 		return template, nil
 	}
 
-	return nil, fmt.Errorf("template %s not found as %s or %s", templateName, JobTemplatesEndpoint, WorkflowJobTemplatesEndpoint)
+	// Only report a definitive not-found when both lookups completed and
+	// returned empty results. Any request failure keeps a generic error so
+	// callers retry rather than treating the template as missing.
+	var jobNotFound *TemplateNotFoundError
+	var workflowNotFound *TemplateNotFoundError
+	if errors.As(jobErr, &jobNotFound) && errors.As(workflowErr, &workflowNotFound) {
+		return nil, &TemplateNotFoundError{Template: templateName}
+	}
+	return nil, fmt.Errorf("failed to look up template %s in %s or %s: job lookup: %v, workflow lookup: %v",
+		templateName, JobTemplatesEndpoint, WorkflowJobTemplatesEndpoint, jobErr, workflowErr)
 }
 
 // GetTemplate retrieves a template by name with caching.

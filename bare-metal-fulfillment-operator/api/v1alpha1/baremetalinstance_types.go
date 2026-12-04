@@ -164,12 +164,12 @@ const (
 
 	// HostConditionProvisionTemplateComplete tracks provision template completion.
 	// Set condition status True on success.
-	// Set condition status False with reason Progressing or TemplateFailed while not complete.
+	// Set condition status False with reason Progressing, TemplateFailed, or TemplateNotFound while not complete.
 	HostConditionProvisionTemplateComplete BareMetalInstanceConditionType = "ProvisionTemplateComplete"
 
 	// HostConditionDeprovisionTemplateComplete tracks deprovision template completion.
 	// Set condition status True on success.
-	// Set condition status False with reason Progressing or TemplateFailed while not complete.
+	// Set condition status False with reason Progressing, TemplateFailed, or TemplateNotFound while not complete.
 	HostConditionDeprovisionTemplateComplete BareMetalInstanceConditionType = "DeprovisionTemplateComplete"
 
 	// HostConditionNetworkAttachmentsReady indicates all network attachments are provisioned.
@@ -200,6 +200,10 @@ const (
 
 	// HostConditionReasonTemplateFailed indicates the template workflow failed.
 	HostConditionReasonTemplateFailed = "TemplateFailed"
+
+	// HostConditionReasonTemplateNotFound indicates AAP could not resolve the
+	// configured template before creating a job.
+	HostConditionReasonTemplateNotFound = "TemplateNotFound"
 
 	// HostConditionReasonPowerOn indicates the host is powered on successfully.
 	HostConditionReasonPowerOn = "PowerOn"

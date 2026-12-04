@@ -88,6 +88,31 @@ var _ = Describe("AAPProvider", func() {
 	})
 
 	Describe("TriggerProvision", func() {
+		Context("when the provision template does not exist in AAP", func() {
+			BeforeEach(func() {
+				provider = provisioning.NewAAPProvider(aapClient, "missing-provision-job", "deprovision-job")
+				aapClient.getTemplateFunc = func(_ context.Context, _ string) (*aap.Template, error) {
+					return nil, &aap.TemplateNotFoundError{Template: "missing-provision-job"}
+				}
+			})
+
+			It("surfaces a provisioning TemplateNotFoundError naming the template", func() {
+				_, err := provider.TriggerProvision(ctx, &v1alpha1.Subnet{})
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *provisioning.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue(), "expected TemplateNotFoundError, got: %v", err)
+				Expect(notFoundErr.Template).To(Equal("missing-provision-job"))
+			})
+
+			It("stays detectable through lifecycle error wrapping", func() {
+				_, err := provider.TriggerProvision(ctx, &v1alpha1.Subnet{})
+				wrapped := fmt.Errorf("failed to trigger provision: %w", err)
+				notFoundErr, ok := provisioning.AsTemplateNotFoundError(wrapped)
+				Expect(ok).To(BeTrue())
+				Expect(notFoundErr.Template).To(Equal("missing-provision-job"))
+			})
+		})
+
 		Context("with job template", func() {
 			BeforeEach(func() {
 				launches = 0
@@ -540,6 +565,38 @@ var _ = Describe("AAPProvider", func() {
 				Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
 				Expect(status.ErrorDetails).To(Equal("Error: Connection timeout"))
 			})
+
+			It("returns a typed error for a structured missing-template artifact", func() {
+				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
+					return &aap.Job{
+						ID:        789,
+						Status:    "failed",
+						Artifacts: json.RawMessage(`{"osac_error":{"code":"template_not_found","template_id":"osac.templates.missing"}}`),
+					}, nil
+				}
+
+				status, err := provider.GetProvisionStatus(ctx, &v1alpha1.ComputeInstance{}, "789")
+
+				Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
+				var notFoundErr *provisioning.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue())
+				Expect(notFoundErr.Template).To(Equal("osac.templates.missing"))
+			})
+
+			It("does not classify an unrecognized custom failure artifact", func() {
+				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
+					return &aap.Job{
+						ID:        789,
+						Status:    "failed",
+						Artifacts: json.RawMessage(`{"osac_error":{"code":"customer_failure","template_id":"osac.templates.custom"}}`),
+					}, nil
+				}
+
+				status, err := provider.GetProvisionStatus(ctx, &v1alpha1.ComputeInstance{}, "789")
+
+				Expect(err).NotTo(HaveOccurred())
+				Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
+			})
 		})
 
 		Context("when job has error status", func() {
@@ -774,6 +831,109 @@ var _ = Describe("AAPProvider", func() {
 				_, err := provider.TriggerDeprovision(ctx, instance, provisionJobs)
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("delete template not configured"))
+			})
+		})
+
+		Context("when the deprovision template does not exist and only deprovision jobs remain in history", func() {
+			BeforeEach(func() {
+				provider = provisioning.NewAAPProvider(aapClient, "provision-job", "missing-deprovision-job")
+				aapClient.getTemplateFunc = func(_ context.Context, _ string) (*aap.Template, error) {
+					return nil, &aap.TemplateNotFoundError{Template: "missing-deprovision-job"}
+				}
+				// Simulates a provision job evicted from status by the
+				// maxHistory trim after repeated deprovision backoff retries.
+				provisionJobs = []v1alpha1.JobStatus{
+					{JobID: "dep-1", Type: v1alpha1.JobTypeDeprovision, State: v1alpha1.JobStateFailed},
+					{JobID: "dep-2", Type: v1alpha1.JobTypeDeprovision, State: v1alpha1.JobStateFailed},
+				}
+			})
+
+			It("surfaces TemplateNotFoundError without interpreting job history", func() {
+				_, err := provider.TriggerDeprovision(ctx, instance, provisionJobs)
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *provisioning.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue(),
+					"the provider must not decide from history; the caller decides: %v", err)
+			})
+		})
+
+		Context("when the deprovision template does not exist and no provision job was ever triggered", func() {
+			BeforeEach(func() {
+				provider = provisioning.NewAAPProvider(aapClient, "provision-job", "missing-deprovision-job")
+				aapClient.getTemplateFunc = func(_ context.Context, _ string) (*aap.Template, error) {
+					return nil, &aap.TemplateNotFoundError{Template: "missing-deprovision-job"}
+				}
+			})
+
+			It("surfaces TemplateNotFoundError for the caller to decide", func() {
+				_, err := provider.TriggerDeprovision(ctx, instance, nil)
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *provisioning.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue(), "expected TemplateNotFoundError, got: %v", err)
+				Expect(notFoundErr.Template).To(Equal("missing-deprovision-job"))
+			})
+		})
+
+		Context("when the deprovision template does not exist but provisioning succeeded", func() {
+			BeforeEach(func() {
+				provider = provisioning.NewAAPProvider(aapClient, "provision-job", "missing-deprovision-job")
+				aapClient.getTemplateFunc = func(_ context.Context, _ string) (*aap.Template, error) {
+					return nil, &aap.TemplateNotFoundError{Template: "missing-deprovision-job"}
+				}
+				provisionJobs = []v1alpha1.JobStatus{
+					{
+						JobID: "9876",
+						Type:  v1alpha1.JobTypeProvision,
+						State: v1alpha1.JobStateSucceeded,
+					},
+				}
+				aapClient.getJobFunc = func(_ context.Context, jobID string) (*aap.Job, error) {
+					return &aap.Job{
+						ID:       9876,
+						Status:   "successful",
+						Started:  time.Now().UTC().Add(-5 * time.Minute),
+						Finished: time.Now().UTC(),
+					}, nil
+				}
+			})
+
+			It("returns TemplateNotFoundError instead of silently skipping cleanup", func() {
+				_, err := provider.TriggerDeprovision(ctx, instance, provisionJobs)
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *provisioning.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue(), "expected TemplateNotFoundError, got: %v", err)
+				Expect(notFoundErr.Template).To(Equal("missing-deprovision-job"))
+			})
+		})
+
+		Context("when the deprovision template does not exist and the provision job failed", func() {
+			BeforeEach(func() {
+				provider = provisioning.NewAAPProvider(aapClient, "provision-job", "missing-deprovision-job")
+				aapClient.getTemplateFunc = func(_ context.Context, _ string) (*aap.Template, error) {
+					return nil, &aap.TemplateNotFoundError{Template: "missing-deprovision-job"}
+				}
+				provisionJobs = []v1alpha1.JobStatus{
+					{
+						JobID: "9876",
+						Type:  v1alpha1.JobTypeProvision,
+						State: v1alpha1.JobStateFailed,
+					},
+				}
+				aapClient.getJobFunc = func(_ context.Context, jobID string) (*aap.Job, error) {
+					return &aap.Job{
+						ID:       9876,
+						Status:   "failed",
+						Started:  time.Now().UTC().Add(-5 * time.Minute),
+						Finished: time.Now().UTC(),
+					}, nil
+				}
+			})
+
+			It("returns TemplateNotFoundError because partial provisioning may need cleanup", func() {
+				_, err := provider.TriggerDeprovision(ctx, instance, provisionJobs)
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *provisioning.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue(), "expected TemplateNotFoundError, got: %v", err)
 			})
 		})
 

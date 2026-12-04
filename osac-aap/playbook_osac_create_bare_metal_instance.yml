@@ -15,6 +15,34 @@
 
   tasks:
     - name: Call the selected bare metal instance template
-      ansible.builtin.include_role:
-        name: "{{ bare_metal_instance.spec.templateID }}"
-        tasks_from: create
+      block:
+        - name: Include the selected bare metal instance template
+          ansible.builtin.include_role:
+            name: "{{ bare_metal_instance.spec.templateID }}"
+            tasks_from: create
+      rescue:
+        - name: Report a missing bare metal instance template
+          when: ansible_failed_result is not defined
+          ansible.builtin.set_stats:
+            aggregate: false
+            per_host: false
+            data:
+              osac_error:
+                code: template_not_found
+                template_id: "{{ bare_metal_instance.spec.templateID }}"
+                message: >-
+                  template role {{ bare_metal_instance.spec.templateID }} was not found
+                  in the execution environment
+                retryable: false
+
+        - name: Stop after a missing bare metal instance template
+          when: ansible_failed_result is not defined
+          ansible.builtin.fail:
+            msg: >-
+              template role {{ bare_metal_instance.spec.templateID }} was not found
+              in the execution environment
+
+        - name: Re-raise a bare metal instance template failure
+          when: ansible_failed_result is defined
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_result.msg | default('bare metal instance template failed') }}"

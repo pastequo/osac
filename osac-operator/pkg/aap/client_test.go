@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -608,6 +609,37 @@ var _ = Describe("Client", func() {
 				_, err := client.GetTemplateByName(ctx, "nonexistent")
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("not found"))
+			})
+
+			It("should return TemplateNotFoundError", func() {
+				_, err := client.GetTemplateByName(ctx, "nonexistent")
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *aap.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeTrue(), "expected TemplateNotFoundError, got: %v", err)
+				Expect(notFoundErr.Template).To(Equal("nonexistent"))
+			})
+		})
+
+		Context("when a template lookup fails transiently", func() {
+			BeforeEach(func() {
+				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.Contains(r.URL.Path, "job_templates") {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(map[string]any{"count": 0, "results": []any{}})
+				}))
+				client = aap.NewClient(server.URL, "test-token", false)
+			})
+
+			It("should not report TemplateNotFoundError", func() {
+				_, err := client.GetTemplateByName(ctx, "maybe-a-job")
+				Expect(err).To(HaveOccurred())
+				var notFoundErr *aap.TemplateNotFoundError
+				Expect(errors.As(err, &notFoundErr)).To(BeFalse(), "transient lookup failure must not surface as TemplateNotFoundError: %v", err)
+				Expect(err.Error()).To(ContainSubstring("failed to look up"),
+					"a lookup failure must not claim the template was not found")
 			})
 		})
 	})

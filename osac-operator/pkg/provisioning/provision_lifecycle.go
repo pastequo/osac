@@ -206,8 +206,16 @@ func PollJob(ctx context.Context, provider ProvisioningProvider, resource client
 		}
 		log.Error(err, "failed to get provision status", "jobID", latestJob.JobID)
 		updatedJob := *latestJob
-		updatedJob.Message = fmt.Sprintf("Failed to get job status: %v", err)
+		if status.State != "" {
+			updatedJob.State = status.State
+			updatedJob.Message = status.MessageWithDetails()
+		} else {
+			updatedJob.Message = fmt.Sprintf("Failed to get job status: %v", err)
+		}
 		UpdateJob(*provState.Jobs, updatedJob)
+		if _, ok := AsTemplateNotFoundError(err); ok {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{RequeueAfter: pollInterval}, nil
 	}
 
@@ -539,8 +547,16 @@ func pollDeprovisionJobForTarget(ctx context.Context, provider ProvisioningProvi
 	if err != nil {
 		log.Error(err, "failed to get deprovision status", "jobID", latestDeprovisionJob.JobID, "target", target)
 		updatedJob := *latestDeprovisionJob
-		updatedJob.Message = fmt.Sprintf("Failed to get deprovision status: %v", err)
+		if status.State != "" {
+			updatedJob.State = status.State
+			updatedJob.Message = status.MessageWithDetails()
+		} else {
+			updatedJob.Message = fmt.Sprintf("Failed to get deprovision status: %v", err)
+		}
 		UpdateJob(*jobs, updatedJob)
+		if _, ok := AsTemplateNotFoundError(err); ok {
+			return ctrl.Result{}, false, err
+		}
 		return ctrl.Result{RequeueAfter: pollInterval}, false, nil
 	}
 

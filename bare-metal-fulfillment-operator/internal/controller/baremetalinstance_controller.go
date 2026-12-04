@@ -46,6 +46,12 @@ import (
 	"github.com/osac-project/osac/osac-operator/pkg/provisioning"
 )
 
+// maxJobHistory bounds the recorded provisioning job history. It must never
+// be zero: AppendJob trims after appending, so a zero limit would erase the
+// entry it just recorded, and canSkipDeprovisioning would then misread an
+// actually-provisioned host as never provisioned.
+const maxJobHistory = provisioning.DefaultMaxJobHistory
+
 // BareMetalInstanceReconciler reconciles a BareMetalInstance object
 type BareMetalInstanceReconciler struct {
 	client.Client
@@ -250,8 +256,8 @@ func mergeBMIJobHistory(previous, desired, current []opv1alpha1.JobStatus) []opv
 		slices.SortStableFunc(current, func(a, b opv1alpha1.JobStatus) int {
 			return a.Timestamp.Time.Compare(b.Timestamp.Time)
 		})
-		if len(current) > provisioning.DefaultMaxJobHistory {
-			current = current[len(current)-provisioning.DefaultMaxJobHistory:]
+		if len(current) > maxJobHistory {
+			current = current[len(current)-maxJobHistory:]
 		}
 	}
 	return current
@@ -868,7 +874,7 @@ func (r *BareMetalInstanceReconciler) reconcileProvisioning(ctx context.Context,
 
 	result, err := provisioning.RunProvisioningLifecycle(ctx, r.ProvisioningProvider, bareMetalInstance,
 		&provisioning.State{Jobs: &bareMetalInstance.Status.ProvisioningJobs, DesiredConfigVersion: desiredVersion},
-		provisioning.DefaultMaxJobHistory, r.ProvisionPollIntervalDuration,
+		maxJobHistory, r.ProvisionPollIntervalDuration,
 		&provisioning.PollCallbacks{
 			OnFailed: func(message string) {
 				markProvisionRetrying(bareMetalInstance, message)
@@ -895,6 +901,18 @@ func (r *BareMetalInstanceReconciler) reconcileProvisioning(ctx context.Context,
 		},
 	)
 	if err != nil {
+		// A definitively missing template fails visibly instead of retrying
+		// forever (OSAC-6942). A later reconcile (spec change, operator
+		// restart) retries once the template exists in AAP.
+		if notFoundErr, ok := provisioning.AsTemplateNotFoundError(err); ok {
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionProvisionTemplateComplete,
+				metav1.ConditionFalse,
+				v1alpha1.HostConditionReasonTemplateNotFound,
+				fmt.Sprintf("template %s not found in AAP; the template reference is immutable: delete and recreate the instance, or create the template in AAP and re-trigger reconciliation", notFoundErr.Template),
+			)
+			return ctrl.Result{}, nil
+		}
 		return result, err
 	}
 
@@ -1406,6 +1424,10 @@ func (r *BareMetalInstanceReconciler) handleDeletion(ctx context.Context, bareMe
 	needsDeprovision := hostID != "" && bareMetalInstance.Spec.TemplateID != "" && bareMetalInstance.Spec.TemplateID != shared.OsacNoopTemplate
 	useLifecycle := managementPending && needsDeprovision
 	anyPending := managementPending || inventoryPending
+	if useLifecycle && hasTerminalDeprovisioningFailure(bareMetalInstance) {
+		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseDeleting
+		return ctrl.Result{}, nil
+	}
 	if anyPending && r.pollEarlierDeprovisionJobs(ctx, bareMetalInstance, useLifecycle) {
 		bareMetalInstance.Status.Phase = v1alpha1.BareMetalInstancePhaseDeleting
 		bareMetalInstance.SetStatusCondition(v1alpha1.HostConditionDeprovisionTemplateComplete, metav1.ConditionFalse,
@@ -1555,26 +1577,53 @@ func (r *BareMetalInstanceReconciler) pollEarlierDeprovisionJobs(ctx context.Con
 }
 
 func (r *BareMetalInstanceReconciler) reconcileDeprovisioning(ctx context.Context, bareMetalInstance *v1alpha1.BareMetalInstance) (ctrl.Result, bool, error) {
+	log := logf.FromContext(ctx)
 	if bareMetalInstance.Status.ProvisioningJobs == nil {
 		bareMetalInstance.Status.ProvisioningJobs = []opv1alpha1.JobStatus{}
 	}
 
 	result, done, err := provisioning.RunDeprovisioningLifecycle(
 		ctx, r.ProvisioningProvider, bareMetalInstance,
-		&bareMetalInstance.Status.ProvisioningJobs, provisioning.DefaultMaxJobHistory, r.ProvisionPollIntervalDuration,
+		&bareMetalInstance.Status.ProvisioningJobs, maxJobHistory, r.ProvisionPollIntervalDuration,
 	)
 	// DeprovisionSkipped is represented as !done + zero result + nil error; treat as done.
 	if !done && result.IsZero() && err == nil {
 		done = true
 	}
 	if err != nil {
-		bareMetalInstance.SetStatusCondition(
-			v1alpha1.HostConditionDeprovisionTemplateComplete,
-			metav1.ConditionFalse,
-			v1alpha1.HostConditionReasonTemplateFailed,
-			"Deprovision job failed",
-		)
-		return result, false, err
+		reason := v1alpha1.HostConditionReasonTemplateFailed
+		if _, ok := provisioning.AsTemplateNotFoundError(err); ok {
+			reason = v1alpha1.HostConditionReasonTemplateNotFound
+		}
+
+		switch {
+		case canSkipDeprovisioning(bareMetalInstance):
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionDeprovisionTemplateComplete,
+				metav1.ConditionFalse,
+				reason,
+				fmt.Sprintf("Deprovisioning failed and was skipped; deletion continues: %v", err),
+			)
+			log.Error(err, "Deprovisioning failed but cleanup is safe to skip; deletion continues")
+			return ctrl.Result{}, true, nil
+		case !shouldRequeueDeprovisioning(err):
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionDeprovisionTemplateComplete,
+				metav1.ConditionFalse,
+				reason,
+				fmt.Sprintf("Deprovisioning failed and will not be retried; deletion remains blocked: %v", err),
+			)
+			log.Error(err, "Deprovisioning stopped; deletion remains blocked until the failure is resolved or an administrator intervenes")
+			return ctrl.Result{}, false, nil
+		default:
+			bareMetalInstance.SetStatusCondition(
+				v1alpha1.HostConditionDeprovisionTemplateComplete,
+				metav1.ConditionFalse,
+				reason,
+				fmt.Sprintf("Deprovisioning failed; will retry: %v", err),
+			)
+			return result, false, err
+		}
 	}
 	if done {
 		bareMetalInstance.SetStatusCondition(
@@ -1592,4 +1641,37 @@ func (r *BareMetalInstanceReconciler) reconcileDeprovisioning(ctx context.Contex
 		)
 	}
 	return result, done, nil
+}
+
+// canSkipDeprovisioning reports whether a failed deprovision operation is safe
+// to bypass. An empty history is deliberately conservative: with any history
+// limit greater than zero (see maxJobHistory), trimming can replace entries
+// but cannot turn a non-empty lifecycle history into an empty one.
+func canSkipDeprovisioning(bareMetalInstance *v1alpha1.BareMetalInstance) bool {
+	if len(bareMetalInstance.Status.ProvisioningJobs) != 0 {
+		return false
+	}
+	provisionCondition := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionProvisionTemplateComplete)
+	return provisionCondition != nil &&
+		provisionCondition.Status == metav1.ConditionFalse &&
+		provisionCondition.Reason == v1alpha1.HostConditionReasonTemplateNotFound
+}
+
+// shouldRequeueDeprovisioning defaults to retrying deprovision failures. A
+// definitively missing template is terminal until AAP or an administrator
+// restores it, so retain the finalizer without creating an error retry loop.
+func shouldRequeueDeprovisioning(err error) bool {
+	_, templateNotFound := provisioning.AsTemplateNotFoundError(err)
+	return !templateNotFound
+}
+
+// hasTerminalDeprovisioningFailure prevents a later status-triggered reconcile
+// from re-entering the normal failed-job backoff after a missing template has
+// already been surfaced. The finalizer remains until an administrator repairs
+// the AAP template or intervenes explicitly.
+func hasTerminalDeprovisioningFailure(bareMetalInstance *v1alpha1.BareMetalInstance) bool {
+	condition := bareMetalInstance.GetStatusCondition(v1alpha1.HostConditionDeprovisionTemplateComplete)
+	return condition != nil &&
+		condition.Status == metav1.ConditionFalse &&
+		condition.Reason == v1alpha1.HostConditionReasonTemplateNotFound
 }

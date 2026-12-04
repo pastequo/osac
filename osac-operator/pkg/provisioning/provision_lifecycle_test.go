@@ -19,6 +19,7 @@ package provisioning
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -556,6 +557,47 @@ var _ = ginkgo.Describe("PollJob output callbacks", func() {
 		Expect(outputError).To(ContainSubstring("failed to retrieve provision outputs"))
 		Expect(callbackCalled).To(BeFalse())
 		Expect(jobs[0].State).To(Equal(v1alpha1.JobStateSucceeded))
+	})
+
+	ginkgo.It("propagates a typed missing-template error from a failed job", func() {
+		provider := &mockProvider{
+			getProvisionStatusFunc: func(context.Context, client.Object, string) (ProvisionStatus, error) {
+				return ProvisionStatus{JobID: "job-1", State: v1alpha1.JobStateFailed},
+					&TemplateNotFoundError{Template: "osac.templates.missing"}
+			},
+		}
+		jobs := []v1alpha1.JobStatus{{JobID: "job-1", Type: v1alpha1.JobTypeProvision, State: v1alpha1.JobStateRunning}}
+		provState := &State{Jobs: &jobs}
+
+		_, err := PollJob(ctx, provider, &v1alpha1.ComputeInstance{}, provState, &jobs[0], time.Second, nil)
+
+		var notFoundErr *TemplateNotFoundError
+		Expect(errors.As(err, &notFoundErr)).To(BeTrue())
+		Expect(notFoundErr.Template).To(Equal("osac.templates.missing"))
+		Expect(jobs[0].State).To(Equal(v1alpha1.JobStateFailed))
+	})
+
+	ginkgo.It("propagates a typed missing-template error from a failed deprovision job", func() {
+		provider := &mockProvider{
+			getDeprovisionStatusFunc: func(context.Context, client.Object, string) (ProvisionStatus, error) {
+				return ProvisionStatus{JobID: "job-1", State: v1alpha1.JobStateFailed},
+					&TemplateNotFoundError{Template: "osac.templates.missing"}
+			},
+		}
+		jobs := []v1alpha1.JobStatus{{
+			JobID:                  "job-1",
+			Type:                   v1alpha1.JobTypeDeprovision,
+			State:                  v1alpha1.JobStateRunning,
+			BlockDeletionOnFailure: true,
+		}}
+
+		_, done, err := PollDeprovisionJob(ctx, provider, &v1alpha1.ComputeInstance{}, &jobs, &jobs[0], 5, time.Second)
+
+		var notFoundErr *TemplateNotFoundError
+		Expect(errors.As(err, &notFoundErr)).To(BeTrue())
+		Expect(notFoundErr.Template).To(Equal("osac.templates.missing"))
+		Expect(done).To(BeFalse())
+		Expect(jobs[0].State).To(Equal(v1alpha1.JobStateFailed))
 	})
 })
 

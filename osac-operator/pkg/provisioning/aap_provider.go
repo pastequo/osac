@@ -143,6 +143,9 @@ func (p *AAPProvider) GetProvisionStatusWithExtraVars(ctx context.Context, resou
 	}
 
 	status := ProvisionStatusWithExtraVars{ProvisionStatus: provisionStatusFromAAPJob(ctx, jobID, job)}
+	if err := templateNotFoundErrorFromAAPJob(job); err != nil {
+		return status, err
+	}
 	if status.State != v1alpha1.JobStateSucceeded {
 		return status, nil
 	}
@@ -289,9 +292,15 @@ func (p *AAPProvider) launchDeprovisionJob(ctx context.Context, resource client.
 }
 
 // launchTemplate launches the named template (job or workflow) and returns the job ID.
+// A definitively missing template (aap.TemplateNotFoundError) is re-surfaced as the
+// package-level TemplateNotFoundError so controllers can stop retrying.
 func (p *AAPProvider) launchTemplate(ctx context.Context, templateName string, resource client.Object, inheritedExtraVars map[string]any) (string, error) {
 	template, err := p.client.GetTemplate(ctx, templateName)
 	if err != nil {
+		var notFoundErr *aap.TemplateNotFoundError
+		if errors.As(err, &notFoundErr) {
+			return "", &TemplateNotFoundError{Template: templateName}
+		}
 		return "", fmt.Errorf("failed to get template: %w", err)
 	}
 	extraVars, err := p.extractExtraVars(ctx, resource)
@@ -423,7 +432,37 @@ func (p *AAPProvider) getJobStatus(ctx context.Context, jobID string) (Provision
 		return ProvisionStatus{}, fmt.Errorf("failed to get job: %w", err)
 	}
 
-	return provisionStatusFromAAPJob(ctx, jobID, job), nil
+	status := provisionStatusFromAAPJob(ctx, jobID, job)
+	if err := templateNotFoundErrorFromAAPJob(job); err != nil {
+		return status, err
+	}
+	return status, nil
+}
+
+// templateNotFoundErrorFromAAPJob reads the explicit failure contract emitted
+// by the stock AAP BMI playbooks. Customized playbooks that do not emit this
+// contract remain ordinary failed jobs and retain the normal retry behavior.
+func templateNotFoundErrorFromAAPJob(job *aap.Job) error {
+	if job.Status != "failed" && job.Status != "error" {
+		return nil
+	}
+	if len(job.Artifacts) == 0 {
+		return nil
+	}
+
+	var artifacts struct {
+		AAPError *struct {
+			Code       string `json:"code"`
+			TemplateID string `json:"template_id"`
+		} `json:"osac_error"`
+	}
+	if err := json.Unmarshal(job.Artifacts, &artifacts); err != nil || artifacts.AAPError == nil {
+		return nil
+	}
+	if artifacts.AAPError.Code != "template_not_found" || strings.TrimSpace(artifacts.AAPError.TemplateID) == "" {
+		return nil
+	}
+	return &TemplateNotFoundError{Template: artifacts.AAPError.TemplateID}
 }
 
 func provisionStatusFromAAPJob(ctx context.Context, jobID string, job *aap.Job) ProvisionStatus {
